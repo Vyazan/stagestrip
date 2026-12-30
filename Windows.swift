@@ -18,6 +18,7 @@ struct WindowItem {
 final class WindowTracker {
     var onChange: (() -> Void)?
     private(set) var windows: [CGWindowID: WindowItem] = [:]
+    private(set) var liveWindowIDs: Set<CGWindowID>?
     private(set) var ordered: [CGWindowID] = []
     private(set) var frontID: CGWindowID?
     private var topOnScreen: [String: CGWindowID] = [:]
@@ -418,7 +419,10 @@ final class WindowTracker {
                 scheduleRefresh()
             }
         }
-        if allWindows != nil { everParked.formIntersection(liveIDs) }
+        if allWindows != nil {
+            everParked.formIntersection(liveIDs)
+            liveWindowIDs = liveIDs.union(found.keys).union(parked.keys)
+        }
 
         removeDeadObservers(activePIDs: activePIDs)
         let oldTopOnScreen = topOnScreen

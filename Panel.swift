@@ -19,6 +19,8 @@ private final class StripItemView: NSView {
     private let titleLayer = CATextLayer()
     private let captionLayer = CATextLayer()
     private var thumbnail: CGImage?
+    private weak var thumbnailImage: NSImage?
+    private weak var iconImage: NSImage?
     private var backdropBrightness: UInt8?
     private let click: (CGWindowID) -> Void
     private let pinLayer = CALayer()
@@ -115,11 +117,17 @@ private final class StripItemView: NSView {
     }
 
     func update(item: WindowItem, image: NSImage?, showsCaption: Bool) {
-        thumbnail = image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        thumbnailLayer.contents = thumbnail
-        thumbnailLayer.minificationFilter = .trilinear
-        iconLayer.contents = item.icon?.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        iconLayer.isHidden = item.icon == nil
+        if image !== thumbnailImage || (image == nil && thumbnail != nil) {
+            thumbnailImage = image
+            thumbnail = image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            thumbnailLayer.contents = thumbnail
+            thumbnailLayer.minificationFilter = .trilinear
+        }
+        if item.icon !== iconImage || (item.icon == nil && iconLayer.contents != nil) {
+            iconImage = item.icon
+            iconLayer.contents = item.icon?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            iconLayer.isHidden = item.icon == nil
+        }
         // A window that can't be captured gets a plain frame with its title.
         let framed = image == nil
         titleLayer.string = framed ? (item.title.isEmpty ? item.appName : item.title) : ""

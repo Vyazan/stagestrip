@@ -7,62 +7,122 @@ final class ThumbnailStore {
     private var requests = Set<CGWindowID>()
     private var lastRequest: [CGWindowID: Date] = [:]
     private var withoutThumbnail = Set<CGWindowID>()
+    private var liveIDs: Set<CGWindowID>?
+    private var fetchingContent = false
+    private static let maxCachedImages = 24
     var onChange: (() -> Void)?
 
     func image(for id: CGWindowID) -> NSImage? { images[id] }
 
+    /// Drops cached thumbnails for windows that no longer exist, and caps extra off-strip entries.
+    func prune(keeping live: Set<CGWindowID>, protected: Set<CGWindowID>) {
+        liveIDs = live
+        for id in Array(images.keys) where !live.contains(id) {
+            images.removeValue(forKey: id)
+        }
+        for id in Array(lastRequest.keys) where !live.contains(id) {
+            lastRequest.removeValue(forKey: id)
+        }
+        withoutThumbnail.formIntersection(live)
+
+        // If many windows stay open across Spaces, keep parked/minimized/visible ones
+        // and trim the oldest off-strip snapshots so memory stays bounded.
+        if images.count > Self.maxCachedImages {
+            let candidates = images.keys
+                .filter { !protected.contains($0) }
+                .sorted { (lastRequest[$0] ?? .distantPast) < (lastRequest[$1] ?? .distantPast) }
+            for id in candidates.prefix(images.count - Self.maxCachedImages) {
+                images.removeValue(forKey: id)
+                lastRequest.removeValue(forKey: id)
+            }
+        }
+    }
+
     func refresh(items: [WindowItem]) {
-        for item in items where !item.minimized && !requests.contains(item.id)
-            && Date().timeIntervalSince(lastRequest[item.id] ?? .distantPast)
+        let now = Date()
+        var due: [WindowItem] = []
+        var seen = Set<CGWindowID>()
+        for item in items where !item.minimized && !requests.contains(item.id) && seen.insert(item.id).inserted
+            && now.timeIntervalSince(lastRequest[item.id] ?? .distantPast)
                 >= (withoutThumbnail.contains(item.id) ? 30 : 2) {
+            due.append(item)
+        }
+        guard !due.isEmpty, !fetchingContent else { return }
+        fetchingContent = true
+        for item in due {
             requests.insert(item.id)
-            lastRequest[item.id] = Date()
-            let id = item.id
-            let ax = item.ax
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                defer { self.requests.remove(id) }
-                // While a window is restoring, CGWindowList already lists it, but this stays true.
-                guard !Self.isMinimized(ax) else { return }
-                do {
-                    let available = try await SCShareableContent.excludingDesktopWindows(
-                        false, onScreenWindowsOnly: true)
-                    guard let window = available.windows.first(where: { $0.windowID == id }) else { return }
-                    let filter = SCContentFilter(desktopIndependentWindow: window)
-                    let configuration = SCStreamConfiguration()
-                    // Full size: the same image fills the whole window while it flies to and from
-                    // the strip, and a tile-sized one turns the text to mush there.
-                    let scale = NSScreen.screens.map(\.backingScaleFactor).max() ?? 1
-                    configuration.width = max(1, Int((window.frame.width * scale).rounded()))
-                    configuration.height = max(1, Int((window.frame.height * scale).rounded()))
-                    configuration.showsCursor = false
-                    configuration.ignoreShadowsSingleWindow = true
-                    configuration.scalesToFit = true
-                    configuration.preservesAspectRatio = true
-                    configuration.captureResolution = .best
-                    let cgImage = try await SCScreenshotManager.captureImage(
-                        contentFilter: filter, configuration: configuration)
-                    // The capture shows the window warped by the minimize animation, and the
-                    // minimized flag turns true only when that ends. So wait, then ask again.
-                    try await Task.sleep(nanoseconds: 700_000_000)
+            lastRequest[item.id] = now
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let available: SCShareableContent
+            do {
+                available = try await SCShareableContent.excludingDesktopWindows(
+                    false, onScreenWindowsOnly: true)
+            } catch {
+                self.fetchingContent = false
+                for item in due { self.requests.remove(item.id) }
+                return
+            }
+            self.fetchingContent = false
+            let windowsByID = Dictionary(uniqueKeysWithValues: available.windows.map { ($0.windowID, $0) })
+            for item in due {
+                let id = item.id
+                let ax = item.ax
+                guard let window = windowsByID[id] else {
+                    self.requests.remove(id)
+                    continue
+                }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { self.requests.remove(id) }
+                    // While a window is restoring, CGWindowList already lists it, but this stays true.
                     guard !Self.isMinimized(ax) else { return }
-                    // A window that hides itself from capture comes back blank: drop any earlier
-                    // image, so the panel shows the framed title instead of an empty tile.
-                    guard Self.hasVisibleContent(cgImage) else {
-                        self.withoutThumbnail.insert(id)
-                        if self.images.removeValue(forKey: id) != nil { self.onChange?() }
-                        return
+                    do {
+                        let filter = SCContentFilter(desktopIndependentWindow: window)
+                        let configuration = SCStreamConfiguration()
+                        // Full size: the same image fills the whole window while it flies to and from
+                        // the strip, and a tile-sized one turns the text to mush there.
+                        let scale = Self.backingScale(for: window.frame)
+                        configuration.width = max(1, Int((window.frame.width * scale).rounded()))
+                        configuration.height = max(1, Int((window.frame.height * scale).rounded()))
+                        configuration.showsCursor = false
+                        configuration.ignoreShadowsSingleWindow = true
+                        configuration.scalesToFit = true
+                        configuration.preservesAspectRatio = true
+                        configuration.captureResolution = .best
+                        let cgImage = try await SCScreenshotManager.captureImage(
+                            contentFilter: filter, configuration: configuration)
+                        // The capture shows the window warped by the minimize animation, and the
+                        // minimized flag turns true only when that ends. So wait, then ask again.
+                        try await Task.sleep(nanoseconds: 700_000_000)
+                        guard !Self.isMinimized(ax) else { return }
+                        if let liveIDs = self.liveIDs, !liveIDs.contains(id) { return }
+                        // A window that hides itself from capture comes back blank: drop any earlier
+                        // image, so the panel shows the framed title instead of an empty tile.
+                        guard Self.hasVisibleContent(cgImage) else {
+                            self.withoutThumbnail.insert(id)
+                            if self.images.removeValue(forKey: id) != nil { self.onChange?() }
+                            return
+                        }
+                        self.withoutThumbnail.remove(id)
+                        let trimmed = Self.trimmingTransparentEdges(of: cgImage)
+                        self.images[id] = NSImage(cgImage: trimmed,
+                                                  size: NSSize(width: trimmed.width, height: trimmed.height))
+                        self.onChange?()
+                    } catch {
+                        // Screen Recording may be denied. The panel displays the app icon and title.
                     }
-                    self.withoutThumbnail.remove(id)
-                    let trimmed = Self.trimmingTransparentEdges(of: cgImage)
-                    self.images[id] = NSImage(cgImage: trimmed,
-                                              size: NSSize(width: trimmed.width, height: trimmed.height))
-                    self.onChange?()
-                } catch {
-                    // Screen Recording may be denied. The panel displays the app icon and title.
                 }
             }
         }
+    }
+
+    private static func backingScale(for quartzFrame: CGRect) -> CGFloat {
+        let mainTop = NSScreen.screens.first?.frame.maxY ?? 0
+        let center = CGPoint(x: quartzFrame.midX, y: mainTop - quartzFrame.midY)
+        return NSScreen.screens.first { $0.frame.contains(center) }?.backingScaleFactor
+            ?? NSScreen.main?.backingScaleFactor ?? 1
     }
 
     private static func isMinimized(_ window: AXUIElement?) -> Bool {

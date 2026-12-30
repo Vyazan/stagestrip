@@ -182,6 +182,12 @@ final class StageStripApp: NSObject, NSApplicationDelegate {
         if let frontID = tracker.frontID, let front = tracker.windows[frontID], !front.minimized {
             visibleItems.append(front)
         }
+        if let liveIDs = tracker.liveWindowIDs {
+            var protected = Set(visibleItems.map(\.id))
+            protected.formUnion(tracker.parked.keys)
+            for (id, item) in tracker.windows where item.minimized { protected.insert(id) }
+            thumbnails.prune(keeping: liveIDs, protected: protected)
+        }
         thumbnails.refresh(items: visibleItems.filter { !tracker.isParked($0.id) })
     }
 

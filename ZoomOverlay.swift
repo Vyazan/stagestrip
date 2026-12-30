@@ -10,8 +10,7 @@ final class ZoomOverlay {
               completion: @escaping () -> Void) {
         generation += 1
         let currentGeneration = generation
-        activePanel?.orderOut(nil)
-        activePanel = nil
+        dismissActivePanel()
 
         // Animating a freshly created window's frame jumps straight to the end,
         // so the panel covers every screen and only its layer moves; that also lets
@@ -30,6 +29,7 @@ final class ZoomOverlay {
         panel.hidesOnDeactivate = false
         // Otherwise the system scales and blurs the overlay as it goes, a flash over the tile.
         panel.animationBehavior = .none
+        panel.isReleasedWhenClosed = false
         panel.alphaValue = 1
 
         let imageLayer = CALayer()
@@ -89,8 +89,7 @@ final class ZoomOverlay {
             if tilt != 0 {
                 DispatchQueue.main.async { [weak self, weak panel] in
                     guard let self, let panel, self.generation == currentGeneration else { return }
-                    panel.orderOut(nil)
-                    self.activePanel = nil
+                    self.dismissPanel(panel)
                 }
                 return
             }
@@ -101,8 +100,7 @@ final class ZoomOverlay {
                     panel.animator().alphaValue = 0
                 } completionHandler: { [weak self, weak panel] in
                     guard let self, let panel, self.generation == currentGeneration else { return }
-                    panel.orderOut(nil)
-                    self.activePanel = nil
+                    self.dismissPanel(panel)
                 }
             }
         }
@@ -266,6 +264,18 @@ final class ZoomOverlay {
             shown()
             animate()
         }
+    }
+
+    private func dismissActivePanel() {
+        guard let panel = activePanel else { return }
+        dismissPanel(panel)
+    }
+
+    private func dismissPanel(_ panel: NSPanel) {
+        panel.orderOut(nil)
+        panel.contentView?.layer?.sublayers?.forEach { $0.removeFromSuperlayer() }
+        panel.close()
+        if activePanel === panel { activePanel = nil }
     }
 
     /// The tile's title at window size, so the text lands exactly as the tile draws it (StripItemView).
